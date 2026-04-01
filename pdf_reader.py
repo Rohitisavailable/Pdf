@@ -1,10 +1,13 @@
 import json
 from pathlib import Path
+import re
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import fitz
 import pypdfium2 as pdfium
+import pyttsx3
 from PIL import ImageTk
 
 
@@ -14,6 +17,7 @@ MAX_ZOOM = 3.0
 ZOOM_STEP = 0.2
 RENDER_QUALITY = 2.0
 PAGE_PADDING = 16
+DEFAULT_TTS_RATE = 180
 
 
 class PdfReaderApp:
@@ -34,6 +38,19 @@ class PdfReaderApp:
         self.doc_cache: dict[str, pdfium.PdfDocument] = {}
         self.fitz_doc_cache: dict[str, fitz.Document] = {}
         self.page_link_regions: list[tuple[tuple[float, float, float, float], int]] = []
+        self.tts_enabled = False
+        self.tts_engine = None
+        self.tts_thread: threading.Thread | None = None
+        self.tts_lock = threading.Lock()
+        self.tts_rate = DEFAULT_TTS_RATE
+        self.tts_sentences: list[str] = []
+        self.tts_sentence_index = 0
+        self.tts_is_paused = False
+        self.tts_stop_event = threading.Event()
+        self.tts_sentence_rects: list[tuple[float, float, float, float]] = []
+        self.canvas_highlight_id = None
+
+        self._init_tts_engine()
 
         self._build_ui()
         self._set_controls_enabled(False)
@@ -79,6 +96,37 @@ class PdfReaderApp:
 
         self.jump_button = tk.Button(controls, text="Go", command=self._jump_to_page, width=6)
         self.jump_button.pack(side="left", padx=(6, 0))
+
+        self.speak_button = tk.Button(controls, text="Speak Page", command=self._speak_current_page, width=11)
+        self.speak_button.pack(side="left", padx=(14, 0))
+
+        self.pause_button = tk.Button(controls, text="Pause", command=self._toggle_pause_tts, width=8)
+        self.pause_button.pack(side="left", padx=(6, 0))
+
+        self.stop_speak_button = tk.Button(controls, text="Stop", command=self._stop_speaking, width=8)
+        self.stop_speak_button.pack(side="left", padx=(6, 0))
+
+        self.rate_label = tk.Label(controls, text="Rate")
+        self.rate_label.pack(side="left", padx=(10, 4))
+
+        self.rate_scale = tk.Scale(
+            controls,
+            from_=120,
+            to=260,
+            orient="horizontal",
+            resolution=5,
+            length=120,
+            showvalue=False,
+            command=self._on_tts_rate_change,
+        )
+        self.rate_scale.set(self.tts_rate)
+        self.rate_scale.pack(side="left")
+
+        if not self.tts_enabled:
+            self.speak_button.configure(state=tk.DISABLED)
+            self.pause_button.configure(state=tk.DISABLED)
+            self.stop_speak_button.configure(state=tk.DISABLED)
+            self.rate_scale.configure(state=tk.DISABLED)
 
         self.status_var = tk.StringVar(value="No PDF loaded")
         status_label = tk.Label(container, textvariable=self.status_var, anchor="w", pady=8)
@@ -148,6 +196,286 @@ class PdfReaderApp:
         self.reset_view_button.configure(state=state)
         self.page_entry.configure(state=state)
         self.jump_button.configure(state=state)
+        tts_state = state if self.tts_enabled else tk.DISABLED
+        self.speak_button.configure(state=tts_state)
+        self.pause_button.configure(state=tts_state)
+        self.stop_speak_button.configure(state=tts_state)
+        self.rate_scale.configure(state=tts_state)
+
+    def _init_tts_engine(self) -> None:
+        try:
+            probe_engine = pyttsx3.init()
+            probe_engine.setProperty("rate", self.tts_rate)
+            probe_engine.stop()
+            self.tts_engine = None
+            self.tts_enabled = True
+        except Exception:
+            self.tts_engine = None
+            self.tts_enabled = False
+
+    def _on_tts_rate_change(self, value: str) -> None:
+        try:
+            self.tts_rate = int(float(value))
+        except ValueError:
+            return
+
+        if self.tts_enabled and self.tts_engine is not None:
+            try:
+                self.tts_engine.setProperty("rate", self.tts_rate)
+            except Exception:
+                pass
+
+    def _get_current_page_text(self) -> str:
+        if not self.pdf_path:
+            return ""
+
+        fitz_doc = self._get_fitz_document(self.pdf_path)
+        if fitz_doc is None or self.page_index >= len(fitz_doc):
+            return ""
+
+        try:
+            page = fitz_doc.load_page(self.page_index)
+            return page.get_text("text").strip()
+        except Exception:
+            return ""
+
+    def _split_text_for_tts(self, text: str) -> list[str]:
+        normalized = re.sub(r"\s+", " ", text).strip()
+        if not normalized:
+            return []
+
+        pieces = re.split(r"(?<=[.!?])\s+", normalized)
+        chunks = [piece.strip() for piece in pieces if piece.strip()]
+        return chunks or [normalized]
+
+    def _build_sentence_highlight_map(self, text: str) -> list[tuple[float, float, float, float]]:
+        """Extract bounding boxes for sentences by matching text blocks on the page."""
+        if not self.pdf_path or not self.tts_sentences:
+            return []
+
+        fitz_doc = self._get_fitz_document(self.pdf_path)
+        if fitz_doc is None or self.page_index >= len(fitz_doc):
+            return []
+
+        try:
+            fitz_page = fitz_doc.load_page(self.page_index)
+            rects = []
+            
+            # Get all text blocks with their coordinates
+            blocks = fitz_page.get_text("blocks")
+            
+            for sentence in self.tts_sentences:
+                found = False
+                # Search through text blocks for matching content
+                for block in blocks:
+                    if len(block) >= 4:
+                        block_text = block[4] if len(block) > 4 else ""
+                        # Simple substring match
+                        if sentence[:20] in block_text or block_text in sentence:
+                            # Found a matching block, use its bounding box
+                            x0, y0, x1, y1 = block[:4]
+                            # Scale to match current zoom and rendering
+                            scaled_rect = (
+                                x0 * self.zoom * RENDER_QUALITY,
+                                y0 * self.zoom * RENDER_QUALITY,
+                                x1 * self.zoom * RENDER_QUALITY,
+                                y1 * self.zoom * RENDER_QUALITY,
+                            )
+                            rects.append(scaled_rect)
+                            found = True
+                            break
+                
+                if not found:
+                    # No match, use empty rect
+                    rects.append((0, 0, 0, 0))
+
+            return rects
+        except Exception:
+            return []
+
+    def _draw_sentence_highlight(self) -> None:
+        """Draw a highlight box around the currently spoken sentence."""
+        if not hasattr(self, "canvas_image_id") or self.canvas_image_id is None:
+            return
+        
+        # Clear old highlight first
+        if self.canvas_highlight_id is not None:
+            self.canvas.delete(self.canvas_highlight_id)
+            self.canvas_highlight_id = None
+
+        if not (0 <= self.tts_sentence_index < len(self.tts_sentence_rects)):
+            return
+
+        rect = self.tts_sentence_rects[self.tts_sentence_index]
+        x0, y0, x1, y1 = rect
+
+        # Skip empty/invalid rects
+        if x0 == x1 == y0 == y1 == 0 or x0 >= x1 or y0 >= y1:
+            return
+
+        try:
+            # Get image canvas position
+            image_coords = self.canvas.coords(self.canvas_image_id)
+            if not image_coords or len(image_coords) < 2:
+                return
+
+            image_x, image_y = image_coords[0], image_coords[1]
+            canvas_x0 = image_x + x0
+            canvas_y0 = image_y + y0
+            canvas_x1 = image_x + x1
+            canvas_y1 = image_y + y1
+
+            # Draw new highlight with yellow border
+            self.canvas_highlight_id = self.canvas.create_rectangle(
+                canvas_x0, canvas_y0, canvas_x1, canvas_y1,
+                outline="#FFD700", width=2, fill=""
+            )
+        except Exception:
+            pass
+
+    def _start_tts_worker(self) -> None:
+        if self.tts_thread and self.tts_thread.is_alive():
+            # If a previous worker is winding down after pause/stop, wait briefly.
+            if self.tts_stop_event.is_set() and self.tts_thread != threading.current_thread():
+                self.tts_thread.join(timeout=1.0)
+            if self.tts_thread and self.tts_thread.is_alive():
+                return
+
+        self.tts_stop_event.clear()
+        # Build highlight map before starting speech
+        combined_text = " ".join(self.tts_sentences) if self.tts_sentences else ""
+        self.tts_sentence_rects = self._build_sentence_highlight_map(combined_text)
+
+        def _run_speech() -> None:
+            local_engine = None
+            try:
+                local_engine = pyttsx3.init()
+                local_engine.setProperty("rate", self.tts_rate)
+                with self.tts_lock:
+                    self.tts_engine = local_engine
+
+                while self.tts_sentence_index < len(self.tts_sentences):
+                    if self.tts_stop_event.is_set():
+                        break
+
+                    sentence = self.tts_sentences[self.tts_sentence_index]
+                    local_engine.say(sentence)
+                    
+                    # Update highlight before speaking
+                    self.root.after(0, self._draw_sentence_highlight)
+                    local_engine.runAndWait()
+
+                    if self.tts_stop_event.is_set():
+                        break
+
+                    self.tts_sentence_index += 1
+                    # Update highlight for next sentence
+                    self.root.after(0, self._draw_sentence_highlight)
+            except Exception:
+                pass
+            finally:
+                if local_engine is not None:
+                    try:
+                        local_engine.stop()
+                    except Exception:
+                        pass
+
+                with self.tts_lock:
+                    self.tts_engine = None
+
+                finished_all = self.tts_sentence_index >= len(self.tts_sentences)
+                if finished_all:
+                    self.tts_sentences = []
+                    self.tts_sentence_index = 0
+                    self.tts_is_paused = False
+                    self.tts_sentence_rects = []
+                # Clear highlight when done
+                self.root.after(0, lambda: self.canvas.delete(self.canvas_highlight_id) if self.canvas_highlight_id else None)
+                self.root.after(0, self._sync_tts_buttons)
+
+        self.tts_thread = threading.Thread(target=_run_speech, daemon=True)
+        self.tts_thread.start()
+        self._sync_tts_buttons()
+
+    def _sync_tts_buttons(self) -> None:
+        if not hasattr(self, "pause_button"):
+            return
+
+        self.pause_button.configure(text="Resume" if self.tts_is_paused else "Pause")
+
+    def _speak_current_page(self) -> None:
+        if not self.tts_enabled:
+            messagebox.showwarning("TTS Unavailable", "Text-to-speech engine is not available on this system.")
+            return
+
+        text = self._get_current_page_text()
+        if not text:
+            messagebox.showinfo("No Text Found", "No readable text found on this page.")
+            return
+
+        self._stop_speaking(silent=True, reset_position=True)
+        self.tts_sentences = self._split_text_for_tts(text)
+        self.tts_sentence_index = 0
+        self.tts_is_paused = False
+        self._start_tts_worker()
+
+    def _toggle_pause_tts(self) -> None:
+        if not self.tts_enabled:
+            return
+
+        is_speaking = self.tts_thread is not None and self.tts_thread.is_alive()
+        has_remaining = self.tts_sentence_index < len(self.tts_sentences)
+
+        if is_speaking and not self.tts_is_paused:
+            self.tts_is_paused = True
+            self.tts_stop_event.set()
+            with self.tts_lock:
+                if self.tts_engine is not None:
+                    try:
+                        self.tts_engine.stop()
+                    except Exception:
+                        pass
+
+            if self.tts_thread and self.tts_thread.is_alive() and self.tts_thread != threading.current_thread():
+                self.tts_thread.join(timeout=1.0)
+
+            self._sync_tts_buttons()
+            return
+
+        if self.tts_is_paused and has_remaining:
+            if self.tts_thread and self.tts_thread.is_alive() and self.tts_thread != threading.current_thread():
+                self.tts_thread.join(timeout=1.0)
+            self.tts_is_paused = False
+            self._start_tts_worker()
+            return
+
+    def _stop_speaking(self, silent: bool = False, reset_position: bool = True) -> None:
+        if not self.tts_enabled:
+            if not silent:
+                messagebox.showwarning("TTS Unavailable", "Text-to-speech engine is not available on this system.")
+            return
+
+        self.tts_stop_event.set()
+
+        with self.tts_lock:
+            if self.tts_engine is not None:
+                try:
+                    self.tts_engine.stop()
+                except Exception:
+                    pass
+
+        if self.tts_thread and self.tts_thread.is_alive() and self.tts_thread != threading.current_thread():
+            self.tts_thread.join(timeout=2.0)
+
+        self.tts_is_paused = False
+        if reset_position:
+            self.tts_sentences = []
+            self.tts_sentence_index = 0
+            self.tts_sentence_rects = []
+        if self.canvas_highlight_id is not None:
+            self.canvas.delete(self.canvas_highlight_id)
+            self.canvas_highlight_id = None
+        self._sync_tts_buttons()
 
     def _open_pdf_dialog(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -219,6 +547,10 @@ class PdfReaderApp:
         if document is None:
             return
 
+        self._stop_speaking(silent=True)
+        if self.canvas_highlight_id is not None:
+            self.canvas.delete(self.canvas_highlight_id)
+            self.canvas_highlight_id = None
         self._remember_active_state()
 
         self.pdf_doc = document
@@ -283,6 +615,7 @@ class PdfReaderApp:
         self.photo_image = ImageTk.PhotoImage(pil_image)
         self.canvas.delete("all")
         self.canvas_image_id = self.canvas.create_image(0, 0, image=self.photo_image, anchor="nw")
+        self.canvas_highlight_id = None
         self._update_canvas_layout()
         self.canvas.xview_moveto(0)
         self.canvas.yview_moveto(0)
@@ -424,6 +757,7 @@ class PdfReaderApp:
             if x0 <= point_x <= x1 and y0 <= point_y <= y1:
                 if 0 <= target_page < len(self.pdf_doc):
                     self.page_index = target_page
+                    self._stop_speaking(silent=True)
                     self._remember_active_state()
                     self._render_current_page()
                     self._save_session()
@@ -497,6 +831,7 @@ class PdfReaderApp:
             return
 
         self.page_index = requested_page - 1
+        self._stop_speaking(silent=True)
         self._remember_active_state()
         self._render_current_page()
         self._save_session()
@@ -506,6 +841,7 @@ class PdfReaderApp:
             return
 
         self.page_index -= 1
+        self._stop_speaking(silent=True)
         self._remember_active_state()
         self._render_current_page()
         self._save_session()
@@ -515,6 +851,7 @@ class PdfReaderApp:
             return
 
         self.page_index += 1
+        self._stop_speaking(silent=True)
         self._remember_active_state()
         self._render_current_page()
         self._save_session()
@@ -644,6 +981,7 @@ class PdfReaderApp:
             pass
 
     def _on_close(self) -> None:
+        self._stop_speaking(silent=True)
         self._save_session()
         for document in self.fitz_doc_cache.values():
             try:
